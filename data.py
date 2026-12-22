@@ -1,70 +1,188 @@
-"""数据层：获取、本地缓存、清洗、质量检查"""
+"""行情获取、缓存、清洗和质量检查。
+
+前复权日线用于信号和回测；不复权日线用于历史回放撮合。
+撮合专用清洗不使用收盘价填补开盘价。
+"""
+
 import os
+
 import numpy as np
 import pandas as pd
+
 
 DATA_DIR = "data"
 
 
 def make_demo(n=800, seed=42):
-    """模拟行情，仅用于演示，页面上会明确标注"""
+    """演示行情，不用于交易工作台撮合。"""
     rng = np.random.default_rng(seed)
     dates = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=n)
     close = 3.5 * np.exp(np.cumsum(rng.normal(0.0003, 0.012, n)))
     prev = np.r_[close[0], close[:-1]]
     open_ = prev * np.exp(rng.normal(0, 0.004, n))
-    return pd.DataFrame({"date": dates, "open": open_.round(4), "close": close.round(4)})
+    return pd.DataFrame({
+        "date": dates,
+        "open": open_.round(4),
+        "close": close.round(4),
+    })
 
 
-def fetch_etf(code, start, end):
-    """AKShare 获取场内 ETF 前复权日线（含开盘价）"""
+def fetch_etf(code, start, end, adjust="qfq"):
     import akshare as ak
-    raw = ak.fund_etf_hist_em(symbol=code, period="daily",
-                              start_date=start, end_date=end, adjust="qfq")
-    return pd.DataFrame({"date": pd.to_datetime(raw["日期"]),
-                         "open": raw["开盘"].astype(float),
-                         "close": raw["收盘"].astype(float)})
+
+    raw = ak.fund_etf_hist_em(
+        symbol=code,
+        period="daily",
+        start_date=start,
+        end_date=end,
+        adjust=adjust,
+    )
+    if raw is None or raw.empty:
+        raise ValueError(f"ETF {code} 在所选区间没有返回日线。")
+
+    missing = {"日期", "收盘"} - set(raw.columns)
+    if missing:
+        raise ValueError(f"日线缺少列：{', '.join(sorted(missing))}")
+
+    # 缺少整列或某天的开盘价时保留 NaN，不用收盘价补。
+    source_open = raw.get("开盘", pd.Series(np.nan, index=raw.index))
+
+    return pd.DataFrame({
+        "date": pd.to_datetime(raw["日期"], errors="coerce"),
+        "open": pd.to_numeric(source_open, errors="coerce"),
+        "close": pd.to_numeric(raw["收盘"], errors="coerce"),
+    })
 
 
-def get_prices(code, start, end, refresh=False):
-    """优先读本地缓存；缓存文件名包含代码和日期范围，避免读到错误区间"""
+def get_prices(code, start, end, refresh=False, adjust="qfq"):
+    """缓存下载后的数据，不缓存清洗补值后的数据。"""
     os.makedirs(DATA_DIR, exist_ok=True)
-    path = os.path.join(DATA_DIR, f"etf_{code}_{start}_{end}.csv")
+    tag = adjust or "raw"
+    path = os.path.join(
+        DATA_DIR, f"etf_daily_v2_{code}_{tag}_{start}_{end}.csv"
+    )
     if os.path.exists(path) and not refresh:
-        return pd.read_csv(path), f"ETF {code} 本地缓存"
-    df = fetch_etf(code, start, end)
+        return pd.read_csv(path), f"ETF {code} 本地缓存（{tag}）"
+
+    df = fetch_etf(code, start, end, adjust=adjust)
     df.to_csv(path, index=False)
-    return df, f"ETF {code} AKShare 获取（已缓存到 data/）"
+    return df, f"ETF {code} AKShare 日线（{tag}，已缓存）"
 
 
-def clean(df):
-    """统一清洗：排序、去重、转换类型、补齐缺失的开盘价"""
+def fetch_etf_minute(code):
+    import akshare as ak
+
+    raw = ak.fund_etf_hist_min_em(symbol=code, period="1", adjust="")
+    return pd.DataFrame({
+        "datetime": pd.to_datetime(raw["时间"], errors="coerce"),
+        "open": pd.to_numeric(raw["开盘"], errors="coerce"),
+        "close": pd.to_numeric(raw["收盘"], errors="coerce"),
+    })
+
+
+def get_minute(code, refresh=False):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    path = os.path.join(DATA_DIR, f"min_{code}.csv")
+    if os.path.exists(path) and not refresh:
+        return pd.read_csv(path, parse_dates=["datetime"]), f"ETF {code} 分钟线本地缓存"
+
+    df = fetch_etf_minute(code)
+    df.to_csv(path, index=False)
+    return df, f"ETF {code} 分钟线 AKShare 获取（已缓存）"
+
+
+def fetch_etf_60m(code, start, end):
+    """获取前复权 60 分钟 ETF 行情。start/end 格式：YYYY-MM-DD。"""
+    import akshare as ak
+
+    raw = ak.fund_etf_hist_min_em(
+        symbol=code,
+        period="60",
+        adjust="qfq",
+        start_date=f"{start} 00:00:00",
+        end_date=f"{end} 15:00:00",
+    )
+    if raw is None or raw.empty:
+        raise ValueError(f"ETF {code} 在所选区间没有返回 60 分钟行情。")
+
+    mapping = {"时间": "datetime", "开盘": "open", "收盘": "close"}
+    missing = set(mapping) - set(raw.columns)
+    if missing:
+        raise ValueError(f"AKShare 返回的行情缺少列：{', '.join(sorted(missing))}")
+
+    return raw[list(mapping)].rename(columns=mapping)
+
+
+def clean(df, *, for_execution=False):
+    """普通清洗兼容旧回测；撮合清洗保留缺价，不补值。"""
     d = df.copy()
     if "open" not in d.columns:
-        d["open"] = d["close"]
-    d["date"] = pd.to_datetime(d["date"])
-    for c in ["open", "close"]:
-        d[c] = pd.to_numeric(d[c], errors="coerce")
-    d = d.dropna(subset=["date", "close"]).sort_values("date").drop_duplicates("date")
-    d["open"] = d["open"].fillna(d["close"])
+        d["open"] = np.nan
+
+    d["date"] = pd.to_datetime(d["date"], errors="coerce").dt.normalize()
+    for col in ("open", "close"):
+        values = pd.to_numeric(d[col], errors="coerce")
+        d[col] = values.where(values.gt(0) & np.isfinite(values))
+
+    d = d.dropna(subset=["date"])
+    d = d.sort_values("date", kind="stable").drop_duplicates("date", keep="last")
+
+    if not for_execution:
+        d = d.dropna(subset=["close"]).copy()
+        d["open"] = d["open"].fillna(d["close"])
+
     return d.reset_index(drop=True)
 
 
+def clean_minute(m):
+    d = m.copy()
+    d["datetime"] = pd.to_datetime(d["datetime"], errors="coerce")
+    d["open"] = pd.to_numeric(d["open"], errors="coerce")
+    d = d.loc[d["open"].gt(0) & np.isfinite(d["open"])]
+    return (
+        d.dropna(subset=["datetime"])
+        .sort_values("datetime")
+        .drop_duplicates("datetime")
+        .reset_index(drop=True)
+    )
+
+
+def _report(checks):
+    return pd.DataFrame([
+        {"检查项": name, "结果": result, "说明": note, "通过": "✅" if ok else "⚠️"}
+        for name, result, note, ok in checks
+    ])
+
+
 def quality_report(d):
-    """数据质量检查，结果以表格展示"""
+    if d.empty:
+        return _report([("交易日数", 0, "没有可用日线", False)])
+
     close, open_ = d["close"], d["open"]
-    ret = close.pct_change().abs()
-    gap_days = d["date"].diff().dt.days.fillna(0)
-    bad_price = (close <= 0) | (open_ <= 0)
-    checks = [
-        ("交易日数", str(len(d)), "至少 120 个才便于计算均线和划分样本内外", len(d) >= 120),
+    large_moves = int(close.pct_change().abs().gt(0.11).sum())
+    gaps = int(d["date"].diff().dt.days.gt(7).sum())
+    missing_open = int(open_.isna().sum())
+
+    return _report([
+        ("交易日数", len(d), "均线和样本内外检验需要历史数据", len(d) >= 120),
         ("日期区间", f"{d['date'].iloc[0]:%Y-%m-%d} 至 {d['date'].iloc[-1]:%Y-%m-%d}", "", True),
-        ("非正价格", str(int(bad_price.sum())), "应为 0", bool(bad_price.sum() == 0)),
-        ("单日涨跌幅超过 ±11%", str(int((ret > 0.11).sum())),
-         "A 股 ETF 涨跌停一般为 ±10%，超过可能是数据错误或未复权", bool((ret > 0.11).sum() == 0)),
-        ("开盘价偏离收盘价超过 ±10%", str(int(((open_ / close - 1).abs() > 0.10).sum())),
-         "一般很少，过多需要检查", bool(((open_ / close - 1).abs() > 0.10).sum() == 0)),
-        ("日期缺口超过 7 天", str(int((gap_days > 7).sum())), "可能存在数据缺失", bool((gap_days > 7).sum() == 0)),
-    ]
-    return pd.DataFrame([{"检查项": a, "结果": b, "说明": c, "通过": "✅" if ok else "⚠️"}
-                         for a, b, c, ok in checks])
+        ("缺少有效开盘价", missing_open, "撮合数据不允许补值", missing_open == 0),
+        ("单日涨跌幅超过 ±11%", large_moves, "请核查异常波动", large_moves == 0),
+        ("日期缺口超过 7 天", gaps, "也可能由节假日造成", gaps == 0),
+    ])
+
+
+def minute_quality_report(m, exec_time="09:31"):
+    t = m["datetime"].dt.strftime("%H:%M")
+    day = m["datetime"].dt.normalize()
+    per_day = m.groupby(day).size()
+    in_session = t.between("09:30", "11:30") | t.between("13:00", "15:00")
+    missing = int((~t.eq(exec_time).groupby(day).any()).sum())
+    outside = int((~in_session).sum())
+
+    return _report([
+        ("分钟根数", len(m), "", len(m) > 0),
+        ("交易日数", len(per_day), "", len(per_day) > 0),
+        ("非交易时段根数", outside, "检查时间标签", outside == 0),
+        (f"缺少 {exec_time} 的交易日", missing, "仅用于分钟线检查，不影响日线回放", missing == 0),
+    ])

@@ -1,11 +1,21 @@
+"""金融工程实验室：定价一致性、远期、套保、久期、Delta 对冲
+依赖 fe_engine.py 中的数值函数。本模块为研究用途，不驱动模拟账户成交。"""
 import numpy as np
 import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 import fe_engine as E
 
+LAYOUT = dict(margin=dict(l=10, r=10, t=50, b=10), hovermode="x unified")
+
+
+def _is_demo(source):
+    """判断当前是否为模拟演示数据（标签以「模拟」开头）"""
+    return str(source).startswith("模拟")
+
 
 def render_lab(prices, source):
+    """prices：前复权日线（date, close）；source：数据来源标签（字符串）"""
     st.subheader("🧪 金融工程实验室")
     st.caption(f"当前行情来源：{source}。公式对应课程知识汇总的模块 M1–M10。")
     module = st.selectbox("选择实验", [
@@ -14,7 +24,7 @@ def render_lab(prices, source):
         "3. 最优套保比率（M3）",
         "4. 债券久期与凸性（M4）",
         "5. Delta 对冲回测（M9）",
-    ])
+    ], key="lab_module")
     if module.startswith("1"):
         _consistency()
     elif module.startswith("2"):
@@ -83,21 +93,32 @@ def _forward():
 
 # ---------- 实验 3：套保比率 ----------
 def _hedge(prices, source):
-    st.caption("最优套保比率 h* = Cov(ΔS, ΔF) / Var(ΔF)。需要现货和期货两条日线，期货请上传 CSV（列名 date、close）。")
-    if source.startswith("模拟"):
+    st.caption("最优套保比率 h* = Cov(ΔS, ΔF) / Var(ΔF)。现货使用前复权日线，"
+               "期货请上传 CSV（列名 date、close）。")
+    if _is_demo(source):
         st.warning("当前现货是模拟数据，请先在左侧选择真实数据，结果才有意义。")
     up = st.file_uploader("上传期货日线 CSV", type="csv", key="h_up")
     if up is None:
         st.info("上传期货数据后即可计算。本页不会用模拟数据代替期货。")
         return
+
     fut = pd.read_csv(up)
+    if not {"date", "close"}.issubset(fut.columns):
+        st.error("期货 CSV 必须包含 date 和 close 两列。")
+        return
+    fut = fut[["date", "close"]].copy()
     fut["date"] = pd.to_datetime(fut["date"])
+    fut["close"] = pd.to_numeric(fut["close"], errors="coerce")
+
     spot = prices[["date", "close"]].copy()
     spot["date"] = pd.to_datetime(spot["date"])
-    m = spot.merge(fut[["date", "close"]], on="date", suffixes=("_s", "_f")).sort_values("date")
+
+    m = (spot.merge(fut, on="date", suffixes=("_s", "_f"))
+             .dropna().sort_values("date"))
     if len(m) < 30:
         st.warning(f"两个序列的共同交易日只有 {len(m)} 天，至少需要 30 天。")
         return
+
     dS = np.log(m["close_s"]).diff().dropna()
     dF = np.log(m["close_f"]).diff().dropna()
     h, r2, red = E.min_var_hedge(dS, dF)
@@ -107,7 +128,8 @@ def _hedge(prices, source):
     m3.metric("方差下降比例", f"{red:.1%}")
     fig = go.Figure(go.Scatter(x=dF, y=dS, mode="markers", name="日收益率"))
     fig.update_layout(title="现货收益 vs 期货收益（回归斜率即 h*）",
-                      xaxis_title="期货日收益", yaxis_title="现货日收益", height=380)
+                      xaxis_title="期货日收益", yaxis_title="现货日收益", height=380,
+                      margin=dict(l=10, r=10, t=50, b=10))
     st.plotly_chart(fig)
 
 
@@ -120,32 +142,35 @@ def _bond():
     yrs = c4.number_input("期限（年）", value=5, min_value=1, step=1, key="b_n")
     bp = st.slider("收益率变动（基点）", -200, 200, 100, step=10, key="b_bp")
 
-    P, D, C = E.bond_risk(face, cpn, y, yrs, 2)
+    price, dur, conv = E.bond_risk(face, cpn, y, yrs, 2)
     dy = bp / 10000
-    P_new = E.bond_risk(face, cpn, y + dy, yrs, 2)[0]
-    approx = P * (1 - D * dy + 0.5 * C * dy * dy)
+    price_new = E.bond_risk(face, cpn, y + dy, yrs, 2)[0]
+    approx = price * (1 - dur * dy + 0.5 * conv * dy * dy)
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("债券价格 P", f"{P:.4f}")
-    m2.metric("修正久期 D*", f"{D:.4f}")
-    m3.metric("货币久期 D*·P", f"{D * P:.4f}")
-    m4.metric("凸性 C", f"{C:.4f}")
-    st.write(f"收益率变动 {bp} 基点后：精确重定价 = {P_new:.4f}，二阶近似 = {approx:.4f}，"
-             f"误差 = {P_new - approx:.4f}")
+    m1.metric("债券价格 P", f"{price:.4f}")
+    m2.metric("修正久期 D*", f"{dur:.4f}")
+    m3.metric("货币久期 D*·P", f"{dur * price:.4f}")
+    m4.metric("凸性 C", f"{conv:.4f}")
+    st.write(f"收益率变动 {bp} 基点后：精确重定价 = {price_new:.4f}，二阶近似 = {approx:.4f}，"
+             f"误差 = {price_new - approx:.4f}")
 
 
 # ---------- 实验 5：Delta 对冲回测 ----------
 def _delta_hedge(prices, source):
     st.caption("卖出一张平值看涨期权，每个交易日按 BS Delta 调整股票仓位。"
-               "卖出时的波动率默认取卖出日之前 60 个交易日的历史波动率，不使用未来数据。")
+               "卖出时的波动率默认取卖出日之前 60 个交易日的历史波动率，不使用未来数据。"
+               "本页使用前复权收盘价，属于研究用途。")
     close = prices["close"].to_numpy(float)
     n_max = min(250, len(close) - 1)
     if n_max < 30:
         st.warning("数据太少，无法回测。")
         return
+
     c1, c2, c3, c4 = st.columns(4)
     days = c1.slider("回测天数", 20, n_max, min(60, n_max), key="d_days")
     cost = c2.number_input("单边交易成本率", value=0.0003, format="%.4f", key="d_cost")
     r = c3.number_input("无风险利率 r", value=0.02, format="%.4f", key="d_r")
+
     s0 = len(close) - 1 - days
     window = close[s0:]
     K = window[0]
@@ -165,6 +190,7 @@ def _delta_hedge(prices, source):
                      margin=dict(l=10, r=10, t=50, b=10))
     st.plotly_chart(f1)
     f2 = go.Figure(go.Scatter(y=res["deltas"], name="Δ"))
-    f2.update_layout(title="每日对冲比率 Δ", height=260, margin=dict(l=10, r=10, t=50, b=10))
+    f2.update_layout(title="每日对冲比率 Δ", height=260,
+                     margin=dict(l=10, r=10, t=50, b=10))
     st.plotly_chart(f2)
     st.caption("提示：σ 设得越接近真实波动，对冲后盈亏越接近 0；交易成本越高，对冲误差越大。")

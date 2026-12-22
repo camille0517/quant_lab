@@ -1,32 +1,20 @@
-import time
-import yfinance as yf
-import pandas as pd
+"""批量下载 ETF 数据到 data/：前复权日线、不复权日线、分钟线
+运行：python download_prices.py"""
+import data as D
 
-TICKER = "510300.SS"   # 沪深300ETF
+CODES = ["510300"]
+START, END = "20210101", "20251231"
 
-out = None
-for attempt in range(1, 6):          # 最多尝试 5 次
-    print(f"第 {attempt} 次尝试下载...")
-    try:
-        df = yf.download(TICKER, start="2023-01-01", end="2025-01-01",
-                         auto_adjust=True, progress=False)
-    except Exception as e:
-        print("出错：", e)
-        df = None
 
-    if df is not None and len(df) > 0:
-        out = pd.DataFrame({
-            "date": df.index.strftime("%Y-%m-%d"),
-            "close": df["Close"].values.ravel(),
-        })
-        break
+def main():
+    for code in CODES:
+        _, m1 = D.get_prices(code, START, END, refresh=True, adjust="qfq")
+        _, m2 = D.get_prices(code, START, END, refresh=True, adjust="")
+        _, m3 = D.get_minute(code, refresh=True)
+        print(m1)
+        print(m2)
+        print(m3)
 
-    print("这次没有拿到数据，等待 60 秒后再试...")
-    time.sleep(60)
 
-if out is None:
-    print("多次尝试仍然失败。请过 30 分钟以后再运行本文件。")
-else:
-    out.to_csv("prices.csv", index=False)
-    print(out.head())
-    print("下载成功，共", len(out), "行")
+if __name__ == "__main__":
+    main()

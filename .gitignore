@@ -1,7 +1,7 @@
+data/
 __pycache__/
+*.pyc
 .venv/
 venv/
-*.pyc
 .idea/
-data/
-*.db
+

@@ -1,282 +1,450 @@
 import ast
 import datetime as dt
+import hashlib
 import os
+
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
 import data as D
 import paper as P
-from strategies import REGISTRY, GRIDS
-from backtest import run_backtest, perf, grid_search
+from backtest import grid_search, perf, run_backtest
 from fe_lab import render_lab
-from ui import inject_css, top_bar, global_data_top, page_home_v2
+from macd60 import render_macd60
+from strategies import GRIDS, REGISTRY
+from ui import inject_css, page_home_v2, top_bar
 
 
-st.set_page_config(page_title="量化研究平台", page_icon="📈", layout="wide")
+st.set_page_config(
+    page_title="二级市场量化平台",
+    page_icon="📈",
+    layout="wide",
+)
+
 RF = 0.02
-LAYOUT = dict(margin=dict(l=10, r=10, t=50, b=10), hovermode="x unified")
+LAYOUT = dict(
+    margin=dict(l=10, r=10, t=50, b=10),
+    hovermode="x unified",
+)
+CHINA_TZ = dt.timezone(dt.timedelta(hours=8))
 
 
-# ---------- 全局数据：所有模块共用同一口径 ----------
-def global_data():
+# ---------- 全局数据 ----------
+def global_data_panel():
     st.sidebar.header("🗂 数据")
-    src = st.sidebar.radio("数据来源", ["模拟数据（演示）", "真实 ETF（AKShare）", "上传 CSV"])
+    src = st.sidebar.radio(
+        "数据来源",
+        ["真实 ETF（AKShare）", "模拟数据（演示）", "上传 CSV"],
+    )
+
+    qfq, raw, code = None, None, None
+    label = ""
+
     if src.startswith("真实"):
-        code = st.sidebar.text_input("ETF 代码", "510300", help="510300 沪深300ETF；159915 创业板ETF")
+        code = st.sidebar.text_input(
+            "ETF 代码",
+            "510300",
+            help="历史回放暂只支持 510300。",
+        ).strip()
+
         c1, c2 = st.sidebar.columns(2)
         start = c1.date_input("开始", dt.date(2021, 1, 1))
-        end = c2.date_input("结束", dt.date.today())
-        refresh = st.sidebar.checkbox("强制重新下载")
-        try:
-            raw, label = D.get_prices(code, start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), refresh)
-        except Exception as e:
-            st.sidebar.error(f"下载失败，已改用模拟数据：{e}")
-            raw, label = D.make_demo(), "模拟数据（下载失败回退）"
+        end = c2.date_input("结束", dt.datetime.now(CHINA_TZ).date())
+        refresh = st.sidebar.button("重新下载日线")
+
+        if len(code) != 6 or not code.isascii() or not code.isdigit():
+            st.sidebar.warning("请输入 6 位 ETF 代码，例如 510300。")
+        elif start > end:
+            st.sidebar.warning("开始日期不能晚于结束日期。")
+        else:
+            s, e = start.strftime("%Y%m%d"), end.strftime("%Y%m%d")
+
+            try:
+                q_df, q_label = D.get_prices(
+                    code, s, e, refresh=refresh, adjust="qfq"
+                )
+                q = D.clean(q_df)
+                if q.empty:
+                    raise ValueError("没有有效的前复权收盘价。")
+                qfq, label = q, q_label
+            except Exception as ex:
+                st.sidebar.error(f"前复权日线不可用：{ex}")
+
+            if qfq is not None:
+                try:
+                    r_df, _ = D.get_prices(
+                        code, s, e, refresh=refresh, adjust=""
+                    )
+                    r = D.clean(r_df, for_execution=True)
+                    if r.empty:
+                        raise ValueError("没有可用的不复权日线日期。")
+                    raw = r
+                except Exception as ex:
+                    st.sidebar.warning(f"不复权日线不可用，不能启动回放：{ex}")
+
     elif src.startswith("上传"):
-        up = st.sidebar.file_uploader("CSV（需 date、close 列，可选 open 列）", type="csv")
-        raw, label = (pd.read_csv(up), f"上传文件：{up.name}") if up else (D.make_demo(), "模拟数据（未上传）")
-    else:
-        raw, label = D.make_demo(), "模拟数据（演示，非真实行情）"
-    prices = D.clean(raw)
-    st.sidebar.caption(f"当前数据：{label}，共 {len(prices)} 个交易日")
-    return prices, label
+        up = st.sidebar.file_uploader(
+            "CSV（需 date、close 列，可选 open 列）",
+            type="csv",
+        )
+        if up is not None:
+            try:
+                q = D.clean(pd.read_csv(up))
+                if q.empty:
+                    raise ValueError("没有有效日线。")
+                qfq = q
+                label = f"上传文件：{up.name}（仅用于展示和回测）"
+            except Exception as ex:
+                st.sidebar.error(f"CSV 读取失败：{ex}")
+
+    if qfq is None:
+        qfq = D.make_demo()
+        label = "模拟数据（演示，不用于撮合）"
+
+    st.sidebar.caption(f"当前数据：{label}，共 {len(qfq)} 个交易日")
+    return qfq, raw, label, code
 
 
-# ---------- 首页 ----------
-def page_home(prices, label):
-    st.title("📈 量化研究平台")
-    st.write("平台按照 **数据 → 研究 → 回测 → 模拟交易 → 实盘信号** 的流程组织，"
-             "并附带金融工程实验室（定价与风险）。")
-    items = [("1 数据", "市场数据、清洗、质量检查、本地缓存"),
-             ("2 研究", "策略库、参数网格、样本内外划分"),
-             ("3 回测", "次日开盘成交、手续费、滑点、基准对照"),
-             ("4 模拟交易", "逐日推进、次日成交、记录保存、排行榜"),
-             ("5 实盘信号", "输出今日目标仓位，不接券商，人工执行")]
-    for col, (t, d) in zip(st.columns(5), items):
-        col.markdown(f"**{t}**\n\n{d}")
-    with st.expander("平台的基本假设（所有模块统一）"):
-        st.markdown("""
-- 信号：第 t 日收盘后产生，只使用第 t 日及之前的数据。
-- 成交：第 t+1 日开盘价，加 5 个基点滑点，另收 0.03% 手续费（最低 5 元）。
-- 仓位：只做多或空仓，不加杠杆，不做空。
-- 基准：买入持有。夏普比率使用年化 2% 的无风险利率。
-- 未考虑：停牌、涨跌停无法成交、融资融券成本。
-""")
-    st.info("当前数据来源：" + label)
+# ---------- 数据 ----------
+def page_data(qfq, raw, label):
+    st.header("数据中心")
 
+    st.subheader("展示与回测数据")
+    st.caption(label)
+    st.dataframe(D.quality_report(qfq), hide_index=True)
 
-# ---------- 1 数据 ----------
-def page_data(prices, label):
-    st.header("1 数据中心")
-    st.caption("所有数据先清洗（排序、去重、类型转换、补齐开盘价），再做质量检查。")
-    st.dataframe(D.quality_report(prices), hide_index=True)
-    fig = go.Figure(go.Scatter(x=prices["date"], y=prices["close"], name="收盘价"))
-    fig.update_layout(title=f"收盘价走势（{label}）", height=380, **LAYOUT)
+    fig = go.Figure(go.Scatter(x=qfq["date"], y=qfq["close"], name="收盘价"))
+    fig.update_layout(title="收盘价走势", height=380, **LAYOUT)
     st.plotly_chart(fig)
-    with st.expander("查看最近 100 个交易日"):
-        st.dataframe(prices.tail(100), hide_index=True)
-    st.download_button("下载清洗后的数据", prices.to_csv(index=False).encode("utf-8-sig"),
-                       "prices_clean.csv", "text/csv")
+
+    with st.expander("查看最近 100 根日线"):
+        st.dataframe(qfq.tail(100), hide_index=True)
+
+    st.download_button(
+        "下载展示与回测数据",
+        qfq.to_csv(index=False).encode("utf-8-sig"),
+        "prices_clean.csv",
+        "text/csv",
+    )
+
+    if raw is not None:
+        with st.expander("不复权撮合数据（缺失开盘价不补齐）"):
+            st.dataframe(D.quality_report(raw), hide_index=True)
+            st.dataframe(raw.tail(100), hide_index=True)
 
 
-# ---------- 2 研究 ----------
-def page_research(prices):
-    st.header("2 策略研究")
+# ---------- 研究 ----------
+def page_research(qfq):
+    st.header("策略研究")
     name = st.selectbox("选择策略", list(REGISTRY))
     cls = REGISTRY[name]
     st.info(f"**{cls.name}**：{cls.desc}")
-    with st.expander("方法说明"):
-        st.markdown(cls.__doc__)
 
-    st.subheader("信号图（默认参数）")
-    sig = cls().target(prices)
-    fig = go.Figure(go.Scatter(x=prices["date"], y=prices["close"], name="收盘价"))
-    fig.add_scatter(x=prices["date"], y=sig * prices["close"].max() * 0.98,
-                    mode="lines", name="目标仓位（1=持有）", line=dict(dash="dot"))
+    with st.expander("方法说明"):
+        st.markdown(cls.__doc__ or "暂无方法说明。")
+
+    sig = cls().target(qfq)
+    fig = go.Figure(go.Scatter(x=qfq["date"], y=qfq["close"], name="收盘价"))
+    fig.add_scatter(
+        x=qfq["date"],
+        y=sig * qfq["close"].max() * 0.98,
+        mode="lines",
+        name="目标仓位（1=持有）",
+        line=dict(dash="dot"),
+    )
     fig.update_layout(title="价格与信号", height=380, **LAYOUT)
     st.plotly_chart(fig)
 
-    st.subheader("参数研究（只在样本内选参数）")
-    in_ratio = st.slider("样本内比例（前一部分用于选参数）", 50, 80, 70) / 100
+    in_ratio = st.slider("样本内比例", 50, 80, 70, key="rs_in") / 100
     if st.button("运行参数网格"):
-        table = grid_search(prices, cls, GRIDS[name], in_ratio)
+        table = grid_search(qfq, cls, GRIDS[name], in_ratio)
         st.dataframe(table.round(4), hide_index=True)
-        st.caption("排序依据是样本内夏普。样本外结果只用于检验策略，不能回头用来挑参数，否则就是过拟合。")
-        st.download_button("下载研究结果", table.to_csv(index=False).encode("utf-8-sig"),
-                           "research.csv", "text/csv")
+        st.caption("按样本内夏普排序；样本外结果只用于检验。")
+        st.download_button(
+            "下载研究结果",
+            table.to_csv(index=False).encode("utf-8-sig"),
+            "research.csv",
+            "text/csv",
+        )
 
 
-# ---------- 3 回测 ----------
-def page_backtest(prices):
-    st.header("3 回测")
+# ---------- 回测 ----------
+def page_backtest(qfq):
+    st.header("回测")
+    mode = st.radio(
+        "回测周期",
+        ["日线策略", "60 分钟 MACD"],
+        horizontal=True,
+        key="bt_cycle",
+    )
+    if mode == "60 分钟 MACD":
+        render_macd60()
+        return
+
+    if len(qfq) < 3:
+        st.warning("日线太少，请扩大日期范围。")
+        return
+
+    st.caption(
+        "本页的日线回测用前复权价格和回测费用参数。"
+        "交易工作台用不复权价格、最低佣金和独立撮合规则，结果可能不同。"
+    )
+
     c1, c2, c3, c4 = st.columns(4)
     name = c1.selectbox("策略", list(REGISTRY), key="bt_name")
     cost = c2.number_input("手续费（基点）", 0.0, 30.0, 3.0)
     slip = c3.number_input("滑点（基点）", 0.0, 50.0, 5.0)
-    in_ratio = c4.slider("样本内比例", 50, 80, 70) / 100
-    ptxt = st.text_input("策略参数（字典写法）", "{}", help="例如 {'fast': 10, 'slow': 60}，可从研究页选定")
+    in_ratio = c4.slider("样本内比例", 50, 80, 70, key="bt_in") / 100
+    ptxt = st.text_input("策略参数", "{}", help="例如 {'fast': 10, 'slow': 60}")
+
     try:
         params = ast.literal_eval(ptxt)
-    except Exception:
-        st.error("参数格式不对，请写成字典，例如 {'fast': 10, 'slow': 60}")
+        if not isinstance(params, dict):
+            raise ValueError("参数必须是字典。")
+        out = run_backtest(qfq, REGISTRY[name](**params).target(qfq), cost, slip)
+    except (SyntaxError, TypeError, ValueError) as ex:
+        st.error(f"无法运行回测：{ex}")
         return
 
-    cls = REGISTRY[name]
-    out = run_backtest(prices, cls(**params).target(prices), cost, slip)
-    cut = int(len(out) * in_ratio)
+    if len(out) < 3:
+        st.warning("回测结果太少，请扩大日期范围。")
+        return
+
+    cut = max(1, min(int(len(out) * in_ratio), len(out) - 1))
     cut_date = out["date"].iloc[cut]
 
     def row(x):
-        return {"总收益": f"{x['total']:.2%}", "年化收益": f"{x['ann']:.2%}",
-                "年化波动": f"{x['vol']:.2%}", "夏普比率": f"{x['sharpe']:.2f}",
-                "最大回撤": f"{x['mdd']:.2%}", "卡玛比率": f"{x['calmar']:.2f}"}
+        return {
+            "总收益": f"{x['total']:.2%}",
+            "年化收益": f"{x['ann']:.2%}",
+            "年化波动": f"{x['vol']:.2%}",
+            "夏普比率": f"{x['sharpe']:.2f}",
+            "最大回撤": f"{x['mdd']:.2%}",
+            "卡玛比率": f"{x['calmar']:.2f}",
+        }
 
-    s, b = perf(out["strat"], RF), perf(out["bench"], RF)
-    table = pd.DataFrame({"策略": row(s), "买入持有": row(b)})
-    extra = pd.DataFrame({"策略": {"换仓次数": int((out["trade"] > 0).sum()),
-                                   "平均持仓比例": f"{out['pos'].mean():.0%}"},
-                          "买入持有": {"换仓次数": 1, "平均持仓比例": "100%"}})
-    st.table(pd.concat([table, extra]))
+    st.table(pd.DataFrame({
+        "策略": row(perf(out["strat"], RF)),
+        "买入持有": row(perf(out["bench"], RF)),
+    }))
 
-    st.subheader("样本内外对比")
-    ins, oos = perf(out["strat"].iloc[:cut], RF), perf(out["strat"].iloc[cut:], RF)
-    st.table(pd.DataFrame({"样本内": row(ins), "样本外": row(oos)}))
-    st.caption(f"分界日期：{cut_date:%Y-%m-%d}。如果样本内很好、样本外明显变差，说明策略可能只是拟合了历史。")
+    with st.expander("样本内外对比"):
+        st.table(pd.DataFrame({
+            "样本内": row(perf(out["strat"].iloc[:cut], RF)),
+            "样本外": row(perf(out["strat"].iloc[cut:], RF)),
+        }))
+        st.caption(f"分界日期：{cut_date:%Y-%m-%d}。历史表现不代表未来收益。")
 
     fig = go.Figure()
     fig.add_scatter(x=out["date"], y=out["eq"], name="策略净值")
-    fig.add_scatter(x=out["date"], y=out["eq_bench"], name="买入持有", line=dict(dash="dot"))
-    fig.add_vline(x=cut_date, line_dash="dash", annotation_text="样本内 | 样本外")
+    fig.add_scatter(
+        x=out["date"],
+        y=out["eq_bench"],
+        name="买入持有",
+        line=dict(dash="dot"),
+    )
+    fig.add_vline(x=cut_date, line_dash="dash")
     fig.update_layout(title="净值曲线（起点为 1）", height=380, **LAYOUT)
     st.plotly_chart(fig)
 
     dd = out["eq"] / out["eq"].cummax() - 1
-    fig2 = go.Figure(go.Scatter(x=out["date"], y=dd, fill="tozeroy", name="回撤"))
+    fig2 = go.Figure(go.Scatter(
+        x=out["date"],
+        y=dd,
+        fill="tozeroy",
+        name="回撤",
+    ))
     fig2.update_layout(title="策略回撤", height=260, **LAYOUT)
     st.plotly_chart(fig2)
 
 
-# ---------- 4 模拟交易 ----------
-def page_paper(prices, label):
-    st.header("4 模拟交易")
-    st.caption("规则：当日下单，**下一交易日开盘价**成交，每笔扣手续费并计入滑点。"
-               "初始 10 万元虚拟资金，记录保存在本机，刷新网页不丢失。")
-    player = st.text_input("玩家名（用来区分账户，建议用学号或姓名拼音）")
-    if not player:
-        st.info("请先输入玩家名。")
+# ---------- 模拟交易 ----------
+def page_paper(qfq, raw, code):
+    st.header("交易工作台｜日线历史回放")
+    st.caption("虚拟资金、模拟订单。不连接券商，不使用实时行情。")
+
+    # 这个请求头必须由完成认证的 Caddy 覆盖写入。
+    # Streamlit 只监听 127.0.0.1，不能直接暴露到公网。
+    username = st.context.headers.get("X-Class-User", "").strip()
+    if not username:
+        st.error("未识别到班级账号，请通过班级网站的 HTTPS 链接登录。")
         return
-    acc = P.get_account(player)
+
+    st.caption(f"当前班级账号：{username}")
+
+    if code != "510300" or raw is None:
+        st.info("请在左侧选择「真实 ETF（AKShare）」，输入 510300，并加载日线。")
+        return
+
+    # 只用今天以前的日线，避免把盘中行情当作已收盘数据。
+    today = pd.Timestamp(dt.datetime.now(CHINA_TZ).date())
+    q = qfq.loc[qfq["date"] < today].reset_index(drop=True)
+    r = raw.loc[raw["date"] < today].reset_index(drop=True)
+
+    if r.empty:
+        st.warning("没有已结束的不复权日线，请检查左侧的日期范围。")
+        return
+
+    if len(q) < P.WARMUP_BARS:
+        st.warning(
+            f"只有 {len(q)} 根已结束的前复权日线，回放需要至少 "
+            f"{P.WARMUP_BARS} 根日线预热。请把开始日期调早。"
+        )
+        return
+
+    # 保留两份日线中出现的日期；缺失的不复权开盘价不补齐。
+    dates = pd.DatetimeIndex(q["date"]).union(pd.DatetimeIndex(r["date"]))
+    dates = dates.sort_values()
+    prices = (
+        r.set_index("date")[["open", "close"]]
+        .reindex(dates)
+        .rename_axis("date")
+        .reset_index()
+    )
+
+    last_day = len(prices) - 1
+    warmup_day = int(dates.searchsorted(q["date"].iloc[P.WARMUP_BARS - 1]))
+    first_day = max(warmup_day, last_day - 60)
+
+    if first_day >= last_day:
+        st.warning("预热完成后没有下一回放日，请扩大日期范围。")
+        return
+
+    # 账本同时绑定登录账号、标的和行情快照。
+    # 不从页面输入或 URL 参数读取账本 ID。
+    digest = hashlib.sha256(f"{username}:{code}".encode("utf-8"))
+    for frame in (prices, q[["date", "close"]]):
+        digest.update(
+            pd.util.hash_pandas_object(frame, index=False).to_numpy().tobytes()
+        )
+    digest.update(f"{first_day}:{last_day}".encode("ascii"))
+    account = "class-daily-v1:" + digest.hexdigest()
+
+    acc = P.get_account(account, first_day)
     i = acc["day_idx"]
-    close = prices["close"].iloc[i]
-    total = acc["cash"] + acc["shares"] * close
+    if not first_day <= i <= last_day:
+        st.error("账本回放日期不在当前数据范围内，无法继续。")
+        return
 
-    b1, b2, b3 = st.columns(3)
-    if b1.button("▶ 前进 1 天"):
-        P.step(player, 1, prices)
-        st.rerun()
-    if b2.button("▶▶ 前进 5 天"):
-        P.step(player, 5, prices)
-        st.rerun()
-    if b3.button("🔁 清空账户"):
-        P.reset(player)
-        st.rerun()
+    current = prices.iloc[i]
+    cur = current["date"]
+    close = current["close"]
 
-    st.markdown(f"### 当前日期：{prices['date'].iloc[i]:%Y-%m-%d}（收盘 {close:.3f}）")
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("总资产", f"{total:,.0f}")
-    m2.metric("可用现金", f"{acc['cash']:,.0f}")
-    m3.metric("持有股数", f"{acc['shares']:,}")
-    m4.metric("收益率", f"{total / P.INIT_CASH - 1:+.2%}")
+    st.subheader(f"{code} · 回放至 {cur:%Y-%m-%d} 收盘")
+    a, b, c = st.columns(3)
 
-    # 参考信号只使用当天及之前的数据
-    sig = REGISTRY["双均线"](fast=20, slow=60).target(prices.iloc[: i + 1]).iloc[-1]
-    st.info(("参考信号（双均线 20/60）：短期趋势偏强，偏向持有。" if sig == 1
-             else "参考信号（双均线 20/60）：短期趋势偏弱，偏向空仓。") + " 仅供学习，最终决定由你做出。")
-
-    st.subheader("下单（下一交易日开盘成交）")
-    qty = st.number_input(f"股数（{P.LOT} 股的整数倍）", min_value=P.LOT, value=P.LOT, step=P.LOT)
-    d_str = prices["date"].iloc[i].strftime("%Y-%m-%d")
-    o1, o2 = st.columns(2)
-    if o1.button("🟥 买入"):
-        if int(qty) % P.LOT:
-            st.error("股数必须是 100 的整数倍。")
-        else:
-            P.place_order(player, "买入", int(qty), d_str)
-            st.success("已提交买入订单，将在下一交易日开盘成交。")
-    if o2.button("🟩 卖出"):
-        if int(qty) % P.LOT:
-            st.error("股数必须是 100 的整数倍。")
-        else:
-            P.place_order(player, "卖出", int(qty), d_str)
-            st.success("已提交卖出订单，将在下一交易日开盘成交。")
-
-    st.subheader("我的资产曲线")
-    eq = P.equity_series(player, prices, i)
-    fig = go.Figure(go.Scatter(x=eq["date"], y=eq["total"], name="我的总资产"))
-    fig.add_hline(y=P.INIT_CASH, line_dash="dot", annotation_text="初始资金")
-    fig.update_layout(title="总资产变化", height=340, **LAYOUT)
-    st.plotly_chart(fig)
-
-    st.subheader("订单与成交记录")
-    st.write("**订单**（最近 50 条）")
-    st.dataframe(P.orders_df(player), hide_index=True)
-    st.write("**成交**")
-    st.dataframe(P.fills_df(player), hide_index=True)
-
-    st.subheader("排行榜")
-    lb = P.leaderboard(prices)
-    if len(lb):
-        st.dataframe(lb.round(4), hide_index=True)
-        st.caption("各玩家停留在不同日期时排名不完全公平，建议全班统一推进到同一天后再比较。")
-
-
-# ---------- 5 实盘信号 ----------
-def page_live(prices):
-    st.header("5 实盘信号")
-    st.warning("本平台不连接券商、不自动下单。这里只输出信号，由你在券商模拟盘中手动执行。")
-    name = st.selectbox("策略", list(REGISTRY), key="lv_name")
-    cls = REGISTRY[name]
-    sig = cls().target(prices).iloc[-1]
-    last = prices.iloc[-1]
-    st.metric(f"最新收盘（{last['date']:%Y-%m-%d}）", f"{last['close']:.3f}")
-    if sig == 1:
-        st.success("今日信号：持有（目标仓位 100%）")
+    if acc["shares"] == 0:
+        total_text = f"¥{acc['cash']:,.2f}"
+    elif pd.notna(close):
+        total = acc["cash"] + acc["shares"] * float(close)
+        total_text = f"¥{total:,.2f}"
     else:
-        st.info("今日信号：空仓（目标仓位 0%）")
-    st.caption("信号只使用截至最新收盘的数据，建议下一交易日开盘执行。")
+        total_text = "暂无估值"
 
-    if st.button("记录今日信号到日志"):
-        os.makedirs("data", exist_ok=True)
-        path = os.path.join("data", "signal_log.csv")
-        row = pd.DataFrame([{"日期": f"{last['date']:%Y-%m-%d}", "策略": name,
-                             "信号": "持有" if sig == 1 else "空仓"}])
-        if os.path.exists(path):
-            old = pd.read_csv(path)
-            if ((old["日期"] == row.loc[0, "日期"]) & (old["策略"] == name)).any():
-                st.info("今日该策略的信号已记录过。")
-                return
-            row = pd.concat([old, row])
-        row.to_csv(path, index=False, encoding="utf-8-sig")
-        st.success("已记录。")
+    a.metric("模拟总资产", total_text)
+    b.metric("现金余额", f"¥{acc['cash']:,.2f}")
+    c.metric("持仓份额", f"{acc['shares']:,}")
+
+    history = q.loc[q["date"] <= cur]
+    if not history.empty and history["date"].iloc[-1] == cur:
+        sig = int(
+            REGISTRY["双均线"](fast=20, slow=60).target(history).iloc[-1]
+        )
+        st.info(f"历史参考信号：{'持有' if sig == 1 else '空仓'} · 日线双均线 20/60")
+    else:
+        st.info("本回放日缺少前复权收盘数据，没有新的策略信号。")
+
+    ref_text = f"¥{close:.3f}" if pd.notna(close) else "缺失"
+    st.caption(
+        f"当日不复权收盘参考价：{ref_text}，不是成交价。"
+        f"下一回放日以不复权开盘价撮合，计入 {P.SLIP:.2%} 滑点；"
+        f"佣金 {P.FEE_RATE:.2%}，每笔最低 ¥{P.MIN_FEE:.2f}。"
+        "开盘价无效时不成交、不顺延。"
+    )
+
+    if i >= last_day:
+        st.info("已到本次回放终点，不能再提交订单。")
+    else:
+        with st.form(f"daily_order_{account}_{i}"):
+            side = st.radio("方向", ["买入", "卖出"], horizontal=True)
+            qty = st.number_input(
+                "数量（份）",
+                min_value=P.LOT,
+                value=P.LOT,
+                step=P.LOT,
+            )
+            submit = st.form_submit_button("确认提交模拟订单")
+
+        if submit:
+            try:
+                oid = P.place_order(
+                    account,
+                    side,
+                    int(qty),
+                    cur.strftime("%Y-%m-%d"),
+                    expected_day=i,
+                    last_day=last_day,
+                )
+                st.success(f"模拟订单 #{oid} 已提交：待成交。")
+            except ValueError as ex:
+                st.warning(str(ex))
+
+        if st.button("推进到下一回放日", key=f"daily_step_{account}_{i}"):
+            P.step(account, prices, expected_day=i)
+            st.rerun()
+
+    st.subheader("订单")
+    orders = P.orders_df(account)
+    if orders.empty:
+        st.caption("暂无订单。")
+    else:
+        st.dataframe(orders, hide_index=True)
+
+    st.subheader("成交")
+    fills = P.fills_df(account)
+    if fills.empty:
+        st.caption("暂无成交。")
+    else:
+        st.dataframe(fills, hide_index=True)
+
+    with st.expander("回放范围和规则"):
+        st.write(
+            f"本次范围：{prices['date'].iloc[first_day]:%Y-%m-%d}"
+            f" 至 {prices['date'].iloc[last_day]:%Y-%m-%d}。"
+        )
+        st.write(
+            "回放按两份日线中出现的日期推进。若数据源整天漏报，"
+            "当前版本没有独立交易日历，无法识别该遗漏。"
+            "涨跌停用上一回放日收盘价估算，不模拟盘口排队。"
+        )
+        st.write(
+            "账本绑定当前账号和行情快照。切换日期范围或重新下载后，"
+            "如果行情内容变了，会打开另一份账本，旧记录不会被删除。"
+        )
 
 
 # ---------- 主流程 ----------
 inject_css()
-page = top_bar()                       # 顶部固定导航（右上角）
-prices, label = global_data_top()      # 数据设置面板
+page = top_bar()
+qfq, raw, label, code = global_data_panel()
 
 if page == "首页":
-    page_home_v2(prices, label)
+    page_home_v2(qfq, label)
 elif page == "数据":
-    page_data(prices, label)
+    page_data(qfq, raw, label)
 elif page == "研究":
-    page_research(prices)
+    page_research(qfq)
 elif page == "回测":
-    page_backtest(prices)
+    page_backtest(qfq)
 elif page == "模拟交易":
-    page_paper(prices, label)
+    if os.environ.get("ENABLE_LOCAL_REPLAY") == "1":
+        page_paper(qfq, raw, code)
+    else:
+        st.info("班级模拟交易尚未启用。")
 elif page == "实盘信号":
-    page_live(prices)
+    st.info("实时交易尚未开放。请使用「模拟交易」中的历史回放工作台。")
+elif page == "金融工程":
+    render_lab(qfq, label)
 else:
-    render_lab(prices, label)
+    st.error(f"未知页面「{page}」。请检查 ui.py 中的导航名称。")

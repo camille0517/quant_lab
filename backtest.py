@@ -44,7 +44,8 @@ def perf(ret, rf=0.02):
     total = eq.iloc[-1] - 1
     ann = eq.iloc[-1] ** (252 / len(r)) - 1
     vol = r.std() * np.sqrt(252)
-    mdd = (eq / eq.cummax() - 1).min()
+    path = np.r_[1.0, eq.to_numpy()]
+    mdd = float((path / np.maximum.accumulate(path) - 1).min())
     return {"total": total, "ann": ann, "vol": vol,
             "sharpe": (ann - rf) / vol if vol > 0 else np.nan,
             "mdd": mdd,

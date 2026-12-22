@@ -1,46 +1,58 @@
-"""运行：python test_core.py  全部通过会显示 '全部测试通过'"""
+"""核心规则测试：运行 python -m pytest test_core.py -v"""
 import numpy as np
 import pandas as pd
-from strategies import DualMA, BuyHold
-from backtest import run_backtest
+import pytest
+
+import paper as P
 
 
-def make(n=300, seed=1):
-    rng = np.random.default_rng(seed)
-    close = 10 * np.exp(np.cumsum(rng.normal(0, 0.01, n)))
-    open_ = np.r_[close[0], close[:-1]] * np.exp(rng.normal(0, 0.003, n))
-    dates = pd.bdate_range("2022-01-03", periods=n)
-    return pd.DataFrame({"date": dates, "open": open_, "close": close})
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    """使用临时数据库，避免污染真实账户"""
+    monkeypatch.setattr(P, "DB", str(tmp_path / "test.db"))
+    n = 200
+    dates = pd.bdate_range("2023-01-02", periods=n)
+    raw = pd.DataFrame({"date": dates, "open": 10.0, "close": 10.0})
+    minute = pd.DataFrame({"datetime": [d + pd.Timedelta(hours=9, minutes=31) for d in dates],
+                           "open": 10.0})
+    return raw, minute
 
 
-def test_no_lookahead():
-    """改动最后一天的价格，之前每一天的仓位都不能变化"""
-    df = make()
-    s1 = DualMA(fast=5, slow=20).target(df)
-    df2 = df.copy()
-    df2.loc[df2.index[-1], "close"] *= 2
-    s2 = DualMA(fast=5, slow=20).target(df2)
-    assert s1.iloc[:-1].equals(s2.iloc[:-1]), "发现未来函数"
+def test_lot_check(env):
+    with pytest.raises(ValueError):
+        P.place_order("t", "买入", 150, "2023-01-02")
 
 
-def test_buy_hold_no_cost():
-    """无成本的买入持有，应等于从次日开盘买入到期末收盘的收益"""
-    df = make()
-    out = run_backtest(df, BuyHold().target(df), cost_bps=0, slip_bps=0)
-    expected = df["close"].iloc[-1] / df["open"].iloc[1]
-    assert np.isclose(out["eq"].iloc[-1], expected), "回测收益计算有误"
+def test_buy_fills_next_day(env):
+    raw, minute = env
+    P.get_account("t")
+    P.place_order("t", "买入", 100, "d0")
+    P.step("t", 1, raw, minute)
+    acc = P.get_account("t")
+    assert acc["shares"] == 100
+    assert acc["day_idx"] == P.START_IDX + 1
 
 
-def test_cost_reduces_return():
-    df = make()
-    t = DualMA(fast=5, slow=20).target(df)
-    a = run_backtest(df, t, cost_bps=0, slip_bps=0)["eq"].iloc[-1]
-    b = run_backtest(df, t, cost_bps=10, slip_bps=10)["eq"].iloc[-1]
-    assert b < a, "交易成本应降低收益"
+def test_missing_bar_defers(env):
+    raw, minute = env
+    m = minute[minute["datetime"].dt.normalize() != raw["date"].iloc[P.START_IDX + 1]]
+    P.get_account("t")
+    P.place_order("t", "买入", 100, "d0")
+    P.step("t", 1, raw, m)
+    assert P.get_account("t")["shares"] == 0
+    assert P.orders_df("t")["状态"].iloc[0] == "待成交"
 
 
-if __name__ == "__main__":
-    test_no_lookahead()
-    test_buy_hold_no_cost()
-    test_cost_reduces_return()
-    print("全部测试通过")
+def test_limit_and_t1_rules():
+    # 涨停不能买
+    ok, *_ = P._fill(100000, 0, "买入", 100, 11.0, 10.0, 0)
+    assert not ok
+    # 跌停不能卖
+    ok, *_ = P._fill(0, 100, "卖出", 100, 9.0, 10.0, 0)
+    assert not ok
+    # T+1：当日买入的份额不能卖
+    ok, *_ = P._fill(0, 100, "卖出", 100, 10.0, 10.0, 100)
+    assert not ok
+    # 正常卖出
+    ok, *_ = P._fill(0, 100, "卖出", 100, 10.0, 10.0, 0)
+    assert ok

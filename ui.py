@@ -1,9 +1,7 @@
-"""界面层：白色简洁风格。顶部固定导航（右上角）、首页总介绍、模块逐段介绍、数据设置面板"""
-import datetime as dt
-import pandas as pd
+"""界面层：白色简洁风格。顶部固定导航（右上角）、首页总介绍、模块逐段介绍。
+数据来源由 app.py 的侧边栏 global_data_panel() 提供。"""
 import streamlit as st
 
-import data as D
 from strategies import REGISTRY
 
 NAV = ["首页", "数据", "研究", "回测", "模拟交易", "实盘信号", "金融工程"]
@@ -73,8 +71,8 @@ div.stButton > button {border-radius: 999px; padding: 0.45rem 1.2rem; font-weigh
 MODULES = [
     {"icon": "📦", "title": "数据中心", "target": "数据", "tag": "01  DATA",
      "purpose": "统一管理市场数据：获取、清洗、质量检查和本地缓存。所有模块使用同一份数据，口径一致。",
-     "bullets": ["支持 AKShare 真实 ETF 日线、CSV 导入和模拟数据",
-                 "自动检查非正价格、异常涨跌幅、日期缺口",
+     "bullets": ["支持 AKShare 真实 ETF 日线与分钟线、CSV 导入和模拟数据",
+                 "自动检查非正价格、异常涨跌幅、日期缺口，并检查分钟线覆盖",
                  "清洗后的数据可下载，便于复核"],
      "vs": "清洗 · 检查 · 缓存"},
     {"icon": "🔬", "title": "策略研究", "target": "研究", "tag": "02  RESEARCH",
@@ -84,13 +82,13 @@ MODULES = [
                  "样本外单独检验，识别过拟合"],
      "vs": "策略 · 参数 · 样本内外"},
     {"icon": "📊", "title": "回测", "target": "回测", "tag": "03  BACKTEST",
-     "purpose": "在历史数据上检验策略表现。次日开盘成交，计入手续费和滑点，并与买入持有对照。",
+     "purpose": "在历史数据上检验策略表现。次日开盘价成交，计入手续费和滑点，并与买入持有对照。",
      "bullets": ["年化收益、夏普比率、最大回撤、卡玛比率",
                  "样本内外分段对比，分界线在图上标出",
                  "可调整成本，观察其对收益的影响"],
      "vs": "收益 · 风险 · 成本"},
     {"icon": "🎮", "title": "模拟交易", "target": "模拟交易", "tag": "04  PAPER TRADING",
-     "purpose": "在真实历史行情中逐日推进，练习下单、成交和持仓管理。订单在下一交易日开盘成交。",
+     "purpose": "在真实历史行情中逐日推进，练习下单、成交和持仓管理。订单在下一交易日 09:31 分钟线开盘价成交。",
      "bullets": ["10 万元虚拟资金，逐日前进",
                  "订单、成交、资产曲线全部保存，刷新不丢失",
                  "排行榜用于课堂比较"],
@@ -129,7 +127,7 @@ def inject_css():
 
 
 def top_bar():
-    """顶部固定导航：左侧品牌，右侧功能按钮"""
+    """顶部固定导航：左侧品牌，右侧功能按钮。返回当前页面名称（与 NAV 中的字符串一致）"""
     st.session_state.setdefault("page", "首页")
     st.session_state.setdefault("nav_w", st.session_state["page"])
     with st.container(key="topbar"):
@@ -144,35 +142,6 @@ def top_bar():
                 st.radio("导航", NAV, key="nav_w", horizontal=True, on_change=_set_page,
                          label_visibility="collapsed")
     return st.session_state["page"]
-
-
-# ---------- 数据设置 ----------
-def global_data_top():
-    with st.expander("⚙️ 数据设置（点开可切换行情来源）", expanded=False):
-        src = st.radio("数据来源", ["模拟数据（演示）", "真实 ETF（AKShare）", "上传 CSV"],
-                       horizontal=True, key="src")
-        if src.startswith("真实"):
-            c1, c2, c3, c4 = st.columns([1.2, 1, 1, 1])
-            code = c1.text_input("ETF 代码", "510300", key="etf_code",
-                                 help="510300 沪深300ETF；159915 创业板ETF")
-            start = c2.date_input("开始", dt.date(2021, 1, 1), key="etf_start")
-            end = c3.date_input("结束", dt.date.today(), key="etf_end")
-            refresh = c4.checkbox("强制重新下载", key="etf_refresh")
-            try:
-                raw, label = D.get_prices(code, start.strftime("%Y%m%d"),
-                                          end.strftime("%Y%m%d"), refresh)
-            except Exception as e:
-                st.error(f"下载失败，已改用模拟数据：{e}")
-                raw, label = D.make_demo(), "模拟数据（下载失败回退）"
-        elif src.startswith("上传"):
-            up = st.file_uploader("CSV（需 date、close 列，可选 open 列）", type="csv", key="up")
-            if up is not None:
-                raw, label = pd.read_csv(up), f"上传文件：{up.name}"
-            else:
-                raw, label = D.make_demo(), "模拟数据（未上传文件）"
-        else:
-            raw, label = D.make_demo(), "模拟数据（演示，非真实行情）"
-    return D.clean(raw), label
 
 
 # ---------- 首页 ----------
@@ -203,6 +172,7 @@ def _module(i, m):
 
 
 def page_home_v2(prices, label):
+    """prices：前复权日线，仅用于显示交易日数；label：数据来源标签"""
     # 第一屏：总介绍
     st.markdown(
         '<div class="hero">'
@@ -233,7 +203,7 @@ def page_home_v2(prices, label):
     steps = [("数据", "获取并清洗行情，检查质量"),
              ("研究", "设计策略，在样本内选参数"),
              ("回测", "次日开盘成交，计入成本"),
-             ("模拟", "逐日推进，检验执行纪律"),
+             ("模拟", "次日 09:31 分钟线成交，检验执行纪律"),
              ("信号", "输出今日信号，人工执行")]
     st.markdown('<div class="steps">' + "".join(
         f'<div class="step"><div class="n">{i}</div><b>{a}</b><br>{b}</div>'
@@ -243,12 +213,13 @@ def page_home_v2(prices, label):
     st.markdown('<div class="sec-title"><h2>平台统一假设</h2>'
                 '<p>所有模块遵守同一套规则</p></div>', unsafe_allow_html=True)
     a1, a2, a3 = st.columns(3)
-    a1.markdown('<div class="assume"><b>信号与成交</b><br>第 t 日收盘后产生信号，只使用当日及之前的数据；第 t+1 日开盘价成交。</div>',
+    a1.markdown('<div class="assume"><b>信号与成交</b><br>第 t 日收盘后产生信号，只使用当日及之前的数据。'
+                '回测在第 t+1 日开盘价成交；模拟交易在第 t+1 日 09:31 分钟线开盘价成交。</div>',
                 unsafe_allow_html=True)
-    a2.markdown('<div class="assume"><b>成本与仓位</b><br>手续费 0.03%（最低 5 元），滑点 5 个基点；只做多或空仓，不加杠杆。</div>',
-                unsafe_allow_html=True)
-    a3.markdown('<div class="assume"><b>评价标准</b><br>与买入持有对照；夏普比率使用年化 2% 无风险利率；样本内外分开检验。</div>',
-                unsafe_allow_html=True)
+    a2.markdown('<div class="assume"><b>成本与仓位</b><br>手续费 0.03%（最低 5 元），滑点 5 个基点；'
+                '只做多或空仓，不加杠杆。</div>', unsafe_allow_html=True)
+    a3.markdown('<div class="assume"><b>评价标准</b><br>与买入持有对照；夏普比率使用年化 2% 无风险利率；'
+                '样本内外分开检验。</div>', unsafe_allow_html=True)
 
     st.markdown('<div class="foot">量化研究平台 · 教学用途 · 数据仅供学习参考，不构成任何投资建议</div>',
                 unsafe_allow_html=True)
